@@ -2197,3 +2197,539 @@ def volt_esg_portal() -> Response:
 </html>
 """
     return Response(portal_html, mimetype="text/html; charset=utf-8")
+
+
+class VoltStageObjective:
+    def __init__(
+        self,
+        obj_id: str,
+        title: str,
+        metric: str,
+        target: int,
+        reward_cores: int,
+        reward_score: int,
+    ):
+        self.obj_id = str(obj_id)
+        self.title = str(title)
+        self.metric = str(metric)
+        self.target = max(1, int(target))
+        self.current = 0
+        self.reward_cores = max(0, int(reward_cores))
+        self.reward_score = max(0, int(reward_score))
+        self.completed = False
+        self.claimed = False
+
+    def advance(self, delta: int = 1) -> bool:
+        if delta <= 0 or self.claimed:
+            return False
+        self.current = min(self.target, self.current + int(delta))
+        if self.current >= self.target:
+            self.completed = True
+        return self.completed
+
+    def reset_for_new_run(self) -> None:
+        if not self.claimed:
+            self.current = 0
+            self.completed = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.obj_id,
+            "title": self.title,
+            "metric": self.metric,
+            "current": self.current,
+            "target": self.target,
+            "pct": min(100, int((self.current / float(self.target)) * 100.0)),
+            "reward_cores": self.reward_cores,
+            "reward_score": self.reward_score,
+            "completed": self.completed,
+            "claimed": self.claimed,
+        }
+
+
+class VoltFxDirector:
+    def __init__(self, core: VoltRupturaCore):
+        self.core = core
+        self.shake_timer: float = 0.0
+        self.shake_intensity: float = 0.0
+        self.hitstop_timer: float = 0.0
+        self.banner_text: str = "VOLT: RUPTURA · SISTEMA OPERATIVO LISTO"
+        self.banner_color: str = "#a3ff12"
+        self.banner_ttl: float = 2.8
+        self.floating_calls: List[Dict[str, Any]] = []
+
+    def trigger_shake(self, intensity: float = 7.0, duration: float = 0.18) -> None:
+        self.shake_intensity = max(self.shake_intensity, float(intensity))
+        self.shake_timer = max(self.shake_timer, float(duration))
+
+    def trigger_hitstop(self, duration: float = 0.035) -> None:
+        self.hitstop_timer = max(self.hitstop_timer, float(duration))
+
+    def announce(self, text: str, color: str = "#a3ff12", ttl: float = 2.6) -> None:
+        self.banner_text = str(text)
+        self.banner_color = str(color)
+        self.banner_ttl = max(0.6, float(ttl))
+
+    def push_callout(self, x: float, y: float, text: str, color: str = "#ffd166") -> None:
+        if len(self.floating_calls) >= 20:
+            self.floating_calls.pop(0)
+        self.floating_calls.append({
+            "x": round(float(x), 1),
+            "y": round(float(y), 1),
+            "vy": -58.0,
+            "text": str(text),
+            "color": str(color),
+            "ttl": 0.85,
+            "max_ttl": 0.85,
+        })
+
+    def step(self, dt: float) -> None:
+        step_dt = max(0.0, min(VoltConfig.MAX_DT, float(dt)))
+        if self.banner_ttl > 0.0:
+            self.banner_ttl = max(0.0, self.banner_ttl - step_dt)
+        if self.shake_timer > 0.0:
+            self.shake_timer = max(0.0, self.shake_timer - step_dt)
+            if self.shake_timer == 0.0:
+                self.shake_intensity = 0.0
+        if self.hitstop_timer > 0.0:
+            self.hitstop_timer = max(0.0, self.hitstop_timer - step_dt)
+
+        kept_calls: List[Dict[str, Any]] = []
+        for fc in self.floating_calls:
+            fc["ttl"] -= step_dt
+            if fc["ttl"] > 0.0:
+                fc["y"] += fc["vy"] * step_dt
+                fc["vy"] *= 0.94
+                kept_calls.append(fc)
+        self.floating_calls = kept_calls
+
+    def offset_xy(self) -> Tuple[float, float]:
+        if self.shake_timer <= 0.0 or self.shake_intensity <= 0.0:
+            return (0.0, 0.0)
+        dx = random.uniform(-self.shake_intensity, self.shake_intensity)
+        dy = random.uniform(-self.shake_intensity, self.shake_intensity)
+        return (round(dx, 2), round(dy, 2))
+
+    def state_dict(self) -> Dict[str, Any]:
+        ox, oy = self.offset_xy()
+        return {
+            "shake_x": ox,
+            "shake_y": oy,
+            "hitstop_active": self.hitstop_timer > 0.0,
+            "banner": {
+                "active": self.banner_ttl > 0.0,
+                "text": self.banner_text if self.banner_ttl > 0.0 else "",
+                "color": self.banner_color,
+            },
+            "callouts": [
+                {
+                    "x": c["x"],
+                    "y": c["y"],
+                    "text": c["text"],
+                    "color": c["color"],
+                    "alpha": round(max(0.0, min(1.0, c["ttl"] / max(0.05, c["max_ttl"]))), 3),
+                }
+                for c in self.floating_calls
+            ],
+        }
+
+
+class VoltRetentionEngine:
+    def __init__(self, core: VoltRupturaCore, accounts: VoltAccountManager):
+        self.core = core
+        self.accounts = accounts
+        self.fx = VoltFxDirector(core)
+        self.run_history: List[Dict[str, Any]] = []
+        self.best_combo: int = 1
+        self.total_pulses: int = 0
+        self.total_jumps: int = 0
+        self.objectives: List[VoltStageObjective] = [
+            VoltStageObjective("obj_cores", "Recolectar 10 Núcleos Dorados", "cores", 10, 8, 400),
+            VoltStageObjective("obj_pulses", "Disparar 6 Pulsos de Sobrecarga", "pulses", 6, 6, 350),
+            VoltStageObjective("obj_mult", "Alcanzar Multiplicador x3", "multiplier", 3, 10, 500),
+        ]
+        self._bind_events()
+
+    def _bind_events(self) -> None:
+        self.core.subscribe("sector_start", self._on_sector_start)
+        self.core.subscribe("jump", self._on_jump)
+        self.core.subscribe("pulse", self._on_pulse)
+        self.core.subscribe("boss_engaged", self._on_boss_engaged)
+        self.core.subscribe("boss_destroyed", self._on_boss_destroyed)
+        self.core.subscribe("crash", self._on_crash)
+        self.core.subscribe("sector_cleared", self._on_sector_cleared)
+
+    def _grant_objective_rewards(self, obj: VoltStageObjective) -> None:
+        if obj.claimed:
+            return
+        obj.completed = True
+        obj.claimed = True
+        self.core.cores_bank += obj.reward_cores
+        self.core.score += obj.reward_score
+        if self.core.score > self.core.best_score:
+            self.core.best_score = self.core.score
+        op = self.core.operator
+        self.fx.push_callout(
+            op.x + (op.size * 0.5),
+            op.y - 16.0,
+            f"+{obj.reward_cores}💠  +{obj.reward_score} PTS",
+            "#a3ff12",
+        )
+        self.fx.announce(f"OBJETIVO CUMPLIDO: {obj.title}", "#a3ff12", 2.8)
+        self.accounts.sync_active_account()
+
+    def _evaluate_objectives(self) -> None:
+        op = self.core.operator
+        if op.multiplier > self.best_combo:
+            self.best_combo = op.multiplier
+        for obj in self.objectives:
+            if obj.claimed:
+                continue
+            if obj.metric == "multiplier":
+                obj.current = min(obj.target, max(obj.current, op.multiplier))
+                if obj.current >= obj.target:
+                    self._grant_objective_rewards(obj)
+
+    def _on_sector_start(self, sector: VoltSectorMap) -> None:
+        self.fx.announce(f"{sector.title} · {sector.tier} ({sector.bpm} BPM)", sector.accent, 2.8)
+        for obj in self.objectives:
+            obj.reset_for_new_run()
+
+    def _on_jump(self, mode: str) -> None:
+        self.total_jumps += 1
+        op = self.core.operator
+        if mode == "air":
+            self.core.spawn_sparks(
+                op.x + (op.size * 0.5),
+                op.y + (op.size * 0.5),
+                "#00f5d4",
+                count=9,
+                speed_lo=65.0,
+                speed_hi=220.0,
+                ttl=0.26,
+            )
+            self.fx.push_callout(op.x + 12.0, op.y - 8.0, "DOBLE SALTO", "#00f5d4")
+
+    def _on_pulse(self, hits: int) -> None:
+        self.total_pulses += 1
+        op = self.core.operator
+        cx = op.x + (op.size * 0.5)
+        cy = op.y + (op.size * 0.5)
+        self.core.spawn_shockwave(cx, cy, VoltConfig.PULSE_RADIUS * 0.72, op.hull_color)
+        self.fx.trigger_shake(intensity=5.5 if hits > 0 else 3.0, duration=0.14)
+        if hits > 0:
+            self.fx.trigger_hitstop(0.025)
+            self.fx.push_callout(cx, cy - 22.0, f"PULSO x{hits}", "#00f5d4")
+        if hits >= 2:
+            self.fx.announce(f"RUPTURA MÚLTIPLE · COMBO x{op.multiplier}", "#ffd166", 1.9)
+
+        for obj in self.objectives:
+            if obj.metric == "pulses" and not obj.claimed:
+                if obj.advance(1):
+                    self._grant_objective_rewards(obj)
+        self._evaluate_objectives()
+
+    def _on_boss_engaged(self, boss_name: str) -> None:
+        self.fx.trigger_shake(intensity=8.0, duration=0.25)
+        self.fx.announce(f"ALERTA DE SECTOR: {boss_name} ACTIVO", "#ff2a6d", 2.8)
+
+    def _on_boss_destroyed(self, boss_name: str) -> None:
+        self.core.cores_bank += 6
+        self.fx.trigger_shake(intensity=11.0, duration=0.35)
+        self.fx.trigger_hitstop(0.045)
+        self.fx.push_callout(self.core.boss.offset_x, self.core.boss.y, "+6 NÚCLEOS", "#ffd166")
+        self.fx.announce(f"{boss_name} NEUTRALIZADO · +6 NÚCLEOS", "#a3ff12", 3.2)
+        self.accounts.sync_active_account()
+
+    def _on_crash(self, final_score: int) -> None:
+        sec_id = self.core.sector.sector_id if self.core.sector else 1
+        pct = self.core.progress_pct
+        self.fx.trigger_shake(intensity=12.0, duration=0.34)
+        self.fx.trigger_hitstop(0.04)
+        self.run_history.append({
+            "ts": int(time.time()),
+            "sector_id": sec_id,
+            "score": int(final_score),
+            "progress_pct": int(pct),
+            "multiplier": int(self.core.operator.multiplier),
+            "outcome": "crash",
+        })
+        self.run_history = self.run_history[-30:]
+        if pct >= 85:
+            self.fx.announce(f"¡A UN PASO ({pct}%)! REINTENTO INMEDIATO", "#ffd166", 3.0)
+        elif pct >= 45:
+            self.fx.announce(f"CAÍDA EN {pct}% · AJUSTA EL RITMO", "#ff2a6d", 2.5)
+        else:
+            self.fx.announce(f"RUPTURA EN {pct}% · PULSA REINICIAR [R]", "#ff2a6d", 2.4)
+        self.accounts.sync_active_account()
+
+    def _on_sector_cleared(self, sec_id: int) -> None:
+        self.core.cores_bank += 10
+        self.run_history.append({
+            "ts": int(time.time()),
+            "sector_id": int(sec_id),
+            "score": int(self.core.score),
+            "progress_pct": 100,
+            "multiplier": int(self.core.operator.multiplier),
+            "outcome": "cleared",
+        })
+        self.run_history = self.run_history[-30:]
+        self.fx.announce(f"SECTOR 0{sec_id} ASEGURADO · +10 NÚCLEOS", "#a3ff12", 3.4)
+        self.accounts.sync_active_account()
+
+    def tick_retention(self, dt: float) -> None:
+        step = max(0.0, min(VoltConfig.MAX_DT, float(dt)))
+        self.fx.step(step)
+        cur_cores = int(self.core.cores_bank)
+        for obj in self.objectives:
+            if obj.metric == "cores" and not obj.claimed:
+                obj.current = min(obj.target, max(obj.current, cur_cores))
+                if obj.current >= obj.target:
+                    self._grant_objective_rewards(obj)
+        self._evaluate_objectives()
+
+    def snapshot(self) -> Dict[str, Any]:
+        acc = self.accounts.current_account()
+        return {
+            "active_account": {
+                "email": acc.get("email", "invitado@volt.esg"),
+                "alias": acc.get("alias", "INVITADO"),
+                "best_score": acc.get("best_score", 0),
+                "total_cores": acc.get("total_cores", 0),
+                "unlocked_sectors": acc.get("unlocked_sectors", [1]),
+            },
+            "stats": {
+                "best_combo": self.best_combo,
+                "total_pulses": self.total_pulses,
+                "total_jumps": self.total_jumps,
+                "runs_logged": len(self.run_history),
+            },
+            "fx": self.fx.state_dict(),
+            "objectives": [o.to_dict() for o in self.objectives],
+            "recent_runs": list(reversed(self.run_history[-8:])),
+        }
+
+
+ESG_RETENTION = VoltRetentionEngine(VOLT_GAME, ESG_ACCOUNTS)
+
+
+def _wire_retention_step() -> None:
+    orig_update = VOLT_GAME.update
+
+    def _wrapped_update(dt: float) -> None:
+        orig_update(dt)
+        ESG_RETENTION.tick_retention(dt)
+
+    VOLT_GAME.update = _wrapped_update
+
+
+_wire_retention_step()
+
+
+@app.route("/api/volt/retention")
+def volt_retention_api() -> Response:
+    return jsonify(ESG_RETENTION.snapshot())
+
+
+@app.route("/hud-pro")
+def volt_esg_hud_pro() -> Response:
+    pro_html = """<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>VOLT: RUPTURA · Consola Táctica ESG</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #050b1e; color: #ffffff;
+      font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+    }
+    #game-iframe {
+      position: fixed; inset: 0; width: 100vw; height: 100vh; border: 0; z-index: 1;
+      transition: transform 60ms linear;
+    }
+    #fx-callout-layer {
+      position: fixed; inset: 0; z-index: 24; pointer-events: none; overflow: hidden;
+    }
+    .fx-callout {
+      position: absolute; transform: translate(-50%, -50%);
+      font-size: 12px; font-weight: 900; letter-spacing: 0.5px;
+      text-shadow: 0 2px 10px rgba(0, 0, 0, 0.85);
+      white-space: nowrap;
+    }
+    #callsign-banner {
+      position: fixed; top: 48px; left: 50%; transform: translateX(-50%); z-index: 28;
+      background: rgba(5, 13, 36, 0.93);
+      border: 1.5px solid #a3ff12; border-radius: 999px;
+      padding: 6px 18px; font-size: 12px; font-weight: 900; letter-spacing: 0.6px;
+      color: #a3ff12; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+      pointer-events: none; transition: opacity 150ms ease;
+    }
+    #callsign-banner.idle { opacity: 0; }
+    #pro-bar {
+      position: fixed; bottom: 84px; right: 16px; z-index: 28;
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: calc(100vw - 32px);
+      background: rgba(6, 15, 42, 0.92);
+      border: 1.5px solid rgba(0, 245, 212, 0.52);
+      border-radius: 14px; padding: 6px 10px; font-size: 11px; font-weight: 800;
+    }
+    .pro-tag { color: #00f5d4; }
+    .pro-mission { color: #ffd166; }
+    .pro-btn {
+      border: 1px solid rgba(255, 255, 255, 0.35); border-radius: 9px;
+      background: rgba(255, 255, 255, 0.08); color: #ffffff;
+      padding: 4px 9px; font-size: 11px; font-weight: 800; cursor: pointer;
+    }
+    #telemetry-modal {
+      display: none; position: fixed; top: 54px; left: 12px; z-index: 36;
+      width: 340px; max-width: calc(100vw - 24px); max-height: 76vh; overflow-y: auto;
+      background: rgba(6, 14, 38, 0.97);
+      border: 1.5px solid #00f5d4; border-radius: 16px; padding: 14px;
+    }
+    #telemetry-modal.open { display: block; }
+    .obj-card {
+      background: rgba(12, 26, 68, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 10px; padding: 8px 10px; margin-bottom: 8px;
+    }
+    .obj-top { display: flex; justify-content: space-between; font-size: 11px; font-weight: 800; }
+    .obj-bar {
+      width: 100%; height: 6px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12); overflow: hidden; margin-top: 5px;
+    }
+    .obj-fill {
+      height: 100%; width: 0%;
+      background: linear-gradient(90deg, #00f5d4 0%, #a3ff12 100%);
+    }
+    .run-row {
+      display: flex; justify-content: space-between; font-size: 11px;
+      padding: 5px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+  </style>
+</head>
+<body>
+  <iframe id="game-iframe" src="/play" title="VOLT: RUPTURA"></iframe>
+  <div id="fx-callout-layer"></div>
+  <div id="callsign-banner" class="idle"></div>
+
+  <div id="pro-bar">
+    <span class="pro-tag" id="lbl-pilot">PILOTO: INVITADO</span>
+    <span class="pro-mission" id="lbl-mission">Objetivos: 0/3</span>
+    <button class="pro-btn" id="btn-telemetry">Misiones y Logs</button>
+    <button class="pro-btn" id="btn-quick-retry">Reintentar</button>
+  </div>
+
+  <div id="telemetry-modal">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <strong style="color:#00f5d4; font-size:12px;">OBJETIVOS DE SECTOR · ESG</strong>
+      <button class="pro-btn" id="btn-close-tel">✕</button>
+    </div>
+    <div id="objectives-box"></div>
+    <div id="stats-box" style="font-size:11px; color:#94a3b8; margin:8px 0;"></div>
+    <div style="color:#ffd166; font-size:11px; font-weight:900; margin-bottom:4px;">HISTORIAL RECIENTE</div>
+    <div id="runs-list"></div>
+  </div>
+
+  <script>
+    const iframeEl = document.getElementById("game-iframe");
+    const calloutLayer = document.getElementById("fx-callout-layer");
+    const bannerEl = document.getElementById("callsign-banner");
+    const pilotEl = document.getElementById("lbl-pilot");
+    const missionEl = document.getElementById("lbl-mission");
+    const objBoxEl = document.getElementById("objectives-box");
+    const statsBoxEl = document.getElementById("stats-box");
+    const runsListEl = document.getElementById("runs-list");
+
+    function renderCallouts(list) {
+      calloutLayer.innerHTML = "";
+      for (const c of (list || [])) {
+        const el = document.createElement("div");
+        el.className = "fx-callout";
+        el.style.left = `${c.x}px`;
+        el.style.top = `${c.y}px`;
+        el.style.color = c.color || "#ffd166";
+        el.style.opacity = String(c.alpha != null ? c.alpha : 1);
+        el.textContent = c.text || "";
+        calloutLayer.appendChild(el);
+      }
+    }
+
+    async function pollRetention() {
+      try {
+        const r = await fetch("/api/volt/retention");
+        if (!r.ok) return;
+        const snap = await r.json();
+
+        const acc = snap.active_account || {};
+        pilotEl.textContent = `PILOTO: ${acc.alias || "INVITADO"} · RÉCORD ${acc.best_score || 0}`;
+
+        const objs = snap.objectives || [];
+        const doneCount = objs.filter((o) => o.claimed).length;
+        missionEl.textContent = `Objetivos: ${doneCount}/${objs.length}`;
+
+        const fx = snap.fx || {};
+        const sx = Number(fx.shake_x || 0);
+        const sy = Number(fx.shake_y || 0);
+        iframeEl.style.transform = (sx || sy) ? `translate(${sx}px, ${sy}px)` : "";
+        renderCallouts(fx.callouts || []);
+
+        const b = fx.banner || {};
+        if (b.active && b.text) {
+          bannerEl.textContent = b.text;
+          bannerEl.style.color = b.color || "#a3ff12";
+          bannerEl.style.borderColor = b.color || "#a3ff12";
+          bannerEl.classList.remove("idle");
+        } else {
+          bannerEl.classList.add("idle");
+        }
+
+        objBoxEl.innerHTML = objs.map((o) => `
+          <div class="obj-card">
+            <div class="obj-top">
+              <span>${o.title}</span>
+              <span style="color:${o.claimed ? "#a3ff12" : "#ffd166"};">${o.current}/${o.target} (+${o.reward_cores}💠)</span>
+            </div>
+            <div class="obj-bar"><div class="obj-fill" style="width:${o.pct || 0}%;"></div></div>
+          </div>
+        `).join("");
+
+        const st = snap.stats || {};
+        statsBoxEl.textContent = `Mejor Combo: x${st.best_combo || 1} · Pulsos: ${st.total_pulses || 0} · Saltos: ${st.total_jumps || 0}`;
+
+        const runs = snap.recent_runs || [];
+        if (!runs.length) {
+          runsListEl.innerHTML = `<div style="font-size:11px; color:#94a3b8;">Aún no hay partidas cerradas.</div>`;
+        } else {
+          runsListEl.innerHTML = runs.map((item) => `
+            <div class="run-row">
+              <span>Sec 0${item.sector_id} · ${item.progress_pct}% (x${item.multiplier || 1})</span>
+              <strong style="color:${item.outcome === "cleared" ? "#a3ff12" : "#ffd166"};">PTS ${item.score}</strong>
+            </div>
+          `).join("");
+        }
+      } catch (_) {}
+    }
+
+    document.getElementById("btn-telemetry").onclick = () => {
+      document.getElementById("telemetry-modal").classList.toggle("open");
+    };
+    document.getElementById("btn-close-tel").onclick = () => {
+      document.getElementById("telemetry-modal").classList.remove("open");
+    };
+    document.getElementById("btn-quick-retry").onclick = async () => {
+      await fetch("/api/volt/step", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "retry", dt: 0.016 })
+      });
+    };
+
+    pollRetention();
+    setInterval(pollRetention, 260);
+  </script>
+</body>
+</html>
+"""
+    return Response(pro_html, mimetype="text/html; charset=utf-8")
