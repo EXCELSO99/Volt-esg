@@ -1045,3 +1045,738 @@ def volt_step_api() -> Response:
     dt = float(body.get("dt", 1.0 / 60.0))
     VOLT_GAME.update(dt)
     return jsonify(VOLT_GAME.build_frame())
+
+
+class VoltProgressionSave:
+    def __init__(self, save_path: str = "volt_esg_save.json"):
+        self.save_path = str(save_path)
+        self.data: Dict[str, Any] = {
+            "studio": "Exelsos y Studios Games",
+            "game": "VOLT: RUPTURA",
+            "best_score": 0,
+            "total_cores": 0,
+            "unlocked_sectors": [1],
+            "cleared_sectors": [],
+            "loadout": {
+                "hull_color": "#a3ff12",
+                "core_color": "#00f5d4",
+                "trail_color": "#00bbf9",
+                "pulse_level": 1,
+                "shield_level": 1,
+            },
+            "palettes": [
+                {"id": "volt_classic", "name": "Volt Clásico", "cost": 0, "hull": "#a3ff12", "core": "#00f5d4", "trail": "#00bbf9"},
+                {"id": "solar_flare", "name": "Destello Solar", "cost": 15, "hull": "#ffd166", "core": "#ff7b00", "trail": "#ffea00"},
+                {"id": "crimson_arc", "name": "Arco Carmesí", "cost": 30, "hull": "#ff2a6d", "core": "#ff758f", "trail": "#c9184a"},
+                {"id": "hyper_violet", "name": "Pulso Violeta", "cost": 50, "hull": "#c084fc", "core": "#38bdf8", "trail": "#a855f7"},
+            ],
+        }
+        self.load_from_disk()
+
+    def load_from_disk(self) -> None:
+        if not self.save_path or not os.path.exists(self.save_path):
+            return
+        try:
+            with open(self.save_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                for key, val in loaded.items():
+                    if key == "loadout" and isinstance(val, dict):
+                        self.data["loadout"].update(val)
+                    elif key in self.data:
+                        self.data[key] = val
+        except Exception:
+            pass
+
+    def save_to_disk(self) -> None:
+        if not self.save_path:
+            return
+        try:
+            with open(self.save_path, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def sync_from_core(self, core: VoltRupturaCore) -> None:
+        changed = False
+        if core.best_score > int(self.data.get("best_score", 0)):
+            self.data["best_score"] = int(core.best_score)
+            changed = True
+        if int(core.cores_bank) != int(self.data.get("total_cores", 0)):
+            self.data["total_cores"] = int(core.cores_bank)
+            changed = True
+        for sid in core.sectors_cleared:
+            if sid not in self.data["cleared_sectors"]:
+                self.data["cleared_sectors"].append(sid)
+                changed = True
+            next_sid = int(sid) + 1
+            if next_sid <= len(VOLT_SECTORS) and next_sid not in self.data["unlocked_sectors"]:
+                self.data["unlocked_sectors"].append(next_sid)
+                changed = True
+        if changed:
+            self.save_to_disk()
+
+    def apply_loadout(self, core: VoltRupturaCore) -> None:
+        lo = self.data.get("loadout", {})
+        core.operator.hull_color = str(lo.get("hull_color", "#a3ff12"))
+        core.operator.core_color = str(lo.get("core_color", "#00f5d4"))
+        core.operator.trail_color = str(lo.get("trail_color", "#00bbf9"))
+        p_lvl = max(1, int(lo.get("pulse_level", 1)))
+        s_lvl = max(1, int(lo.get("shield_level", 1)))
+        core.operator.max_energy = VoltConfig.ENERGY_MAX + ((p_lvl - 1) * 15.0)
+        core.operator.energy = min(core.operator.max_energy, core.operator.energy)
+        core.operator.max_air_jumps = 1 + (1 if s_lvl >= 3 else 0)
+
+    def select_palette(self, palette_id: str, core: VoltRupturaCore) -> Dict[str, Any]:
+        for pal in self.data.get("palettes", []):
+            if pal.get("id") == palette_id:
+                cost = int(pal.get("cost", 0))
+                if self.data["total_cores"] >= cost or cost == 0:
+                    self.data["loadout"]["hull_color"] = pal["hull"]
+                    self.data["loadout"]["core_color"] = pal["core"]
+                    self.data["loadout"]["trail_color"] = pal["trail"]
+                    self.apply_loadout(core)
+                    self.save_to_disk()
+                    return {"ok": True, "selected": pal["id"], "save": self.data}
+                return {"ok": False, "reason": "insufficient_cores", "required": cost}
+        return {"ok": False, "reason": "palette_not_found"}
+
+    def upgrade_stat(self, stat_name: str, core: VoltRupturaCore) -> Dict[str, Any]:
+        key_map = {
+            "pulse": ("pulse_level", 25),
+            "shield": ("shield_level", 30),
+        }
+        if stat_name not in key_map:
+            return {"ok": False, "reason": "invalid_stat"}
+        field, base_cost = key_map[stat_name]
+        cur_lvl = int(self.data["loadout"].get(field, 1))
+        if cur_lvl >= 5:
+            return {"ok": False, "reason": "max_level"}
+        cost = base_cost * cur_lvl
+        if self.data["total_cores"] < cost and core.cores_bank < cost:
+            return {"ok": False, "reason": "insufficient_cores", "required": cost}
+        if core.cores_bank >= cost:
+            core.cores_bank -= cost
+        self.data["total_cores"] = int(core.cores_bank)
+        self.data["loadout"][field] = cur_lvl + 1
+        self.apply_loadout(core)
+        self.save_to_disk()
+        return {"ok": True, "field": field, "level": cur_lvl + 1, "save": self.data}
+
+
+class RhythmAudioProfile:
+    BASE_NOTES_HZ = [
+        220.00, 261.63, 329.63, 392.00,
+        440.00, 392.00, 329.63, 293.66,
+        246.94, 293.66, 369.99, 440.00,
+        493.88, 440.00, 369.99, 329.63,
+    ]
+
+    @classmethod
+    def build_track(cls, bpm: int = 136, multiplier: int = 1) -> Dict[str, Any]:
+        safe_bpm = max(70, min(220, int(bpm)))
+        step_sec = (60.0 / float(safe_bpm)) / 2.0
+        pitch_shift = 2.0 ** (max(0, int(multiplier) - 1) * 0.04)
+        notes = [
+            {
+                "idx": i,
+                "freq": round(freq * pitch_shift, 2),
+                "duration": round(step_sec * 0.80, 4),
+                "wave": "sawtooth" if (i % 4 == 0) else "triangle",
+            }
+            for i, freq in enumerate(cls.BASE_NOTES_HZ)
+        ]
+        return {
+            "bpm": safe_bpm,
+            "step_sec": round(step_sec, 4),
+            "multiplier": int(multiplier),
+            "notes": notes,
+        }
+
+
+ESG_SAVE = VoltProgressionSave()
+ESG_SAVE.apply_loadout(VOLT_GAME)
+
+
+def _wire_esg_events() -> None:
+    def _on_any_change(*_args: Any) -> None:
+        ESG_SAVE.sync_from_core(VOLT_GAME)
+
+    VOLT_GAME.subscribe("coin", _on_any_change)
+    VOLT_GAME.subscribe("crash", _on_any_change)
+    VOLT_GAME.subscribe("sector_cleared", _on_any_change)
+    VOLT_GAME.subscribe("boss_destroyed", _on_any_change)
+
+
+_wire_esg_events()
+
+
+@app.route("/api/volt/profile")
+def volt_profile_api() -> Response:
+    ESG_SAVE.sync_from_core(VOLT_GAME)
+    bpm = VOLT_GAME.sector.bpm if VOLT_GAME.sector else 136
+    return jsonify({
+        "profile": ESG_SAVE.data,
+        "audio": RhythmAudioProfile.build_track(bpm=bpm, multiplier=VOLT_GAME.operator.multiplier),
+    })
+
+
+@app.route("/api/volt/workshop", methods=["POST"])
+def volt_workshop_api() -> Response:
+    body = request.get_json(silent=True) or {}
+    op_type = str(body.get("op", "")).strip()
+    if op_type == "palette":
+        res = ESG_SAVE.select_palette(str(body.get("palette_id", "")), VOLT_GAME)
+        return jsonify(res)
+    if op_type == "upgrade":
+        res = ESG_SAVE.upgrade_stat(str(body.get("stat", "")), VOLT_GAME)
+        return jsonify(res)
+    return jsonify({"ok": False, "reason": "unknown_op", "profile": ESG_SAVE.data})
+
+
+@app.route("/")
+def volt_esg_index() -> Response:
+    initial_state = json.dumps(VOLT_GAME.build_frame())
+    sectors_meta = json.dumps([s.meta() for s in VOLT_SECTORS])
+    profile_json = json.dumps(ESG_SAVE.data)
+    audio_json = json.dumps(RhythmAudioProfile.build_track())
+    html_view = f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>VOLT: RUPTURA · Exelsos y Studios Games</title>
+  <style>
+    * {{ box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }}
+    html, body {{
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #050b1e; color: #ffffff;
+      font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+    }}
+    #esg-root {{ position: relative; width: 100vw; height: 100vh; overflow: hidden; }}
+    canvas#volt-canvas {{ display: block; width: 100%; height: 100%; touch-action: none; }}
+    #rotate-overlay {{
+      display: none; position: fixed; inset: 0; z-index: 60;
+      background: rgba(5, 11, 30, 0.96);
+      align-items: center; justify-content: center; text-align: center; padding: 24px;
+    }}
+    @media (orientation: portrait) and (max-width: 920px) {{
+      #rotate-overlay.show {{ display: flex; }}
+    }}
+    #top-hud {{
+      position: fixed; top: 8px; left: 10px; right: 10px; z-index: 20;
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 8px; flex-wrap: wrap; pointer-events: none;
+    }}
+    .hud-group {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; pointer-events: auto; }}
+    .chip {{
+      background: rgba(8, 18, 48, 0.88);
+      border: 1.5px solid rgba(0, 245, 212, 0.45);
+      border-radius: 999px; padding: 5px 11px;
+      font-size: 11px; font-weight: 800; color: #ffffff;
+    }}
+    button.chip, select.chip {{ cursor: pointer; }}
+    .meter-wrap {{
+      width: 112px; height: 10px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14); overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.25); display: inline-block; vertical-align: middle;
+    }}
+    .meter-fill {{
+      height: 100%; width: 75%;
+      background: linear-gradient(90deg, #00bbf9 0%, #00f5d4 60%, #a3ff12 100%);
+      transition: width 80ms linear;
+    }}
+    #thumb-controls {{
+      position: fixed; bottom: 14px; left: 16px; right: 16px; z-index: 22;
+      display: flex; justify-content: space-between; align-items: flex-end; pointer-events: none;
+    }}
+    .thumb-btn {{
+      min-width: 116px; height: 62px; padding: 0 18px; border-radius: 16px;
+      font-size: 13px; font-weight: 900; letter-spacing: 0.5px;
+      cursor: pointer; pointer-events: auto;
+      border: 2px solid rgba(255, 255, 255, 0.65);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }}
+    #btn-jump {{
+      background: linear-gradient(180deg, #a3ff12 0%, #55b800 100%);
+      color: #061402;
+    }}
+    #btn-pulse {{
+      background: linear-gradient(180deg, #00f5d4 0%, #0077b6 100%);
+      color: #031324;
+    }}
+    #workshop-drawer {{
+      display: none; position: fixed; top: 52px; right: 12px; z-index: 30;
+      width: 310px; max-width: calc(100vw - 24px);
+      background: rgba(7, 16, 44, 0.96);
+      border: 1.5px solid #00f5d4; border-radius: 16px; padding: 14px;
+    }}
+    #workshop-drawer.open {{ display: block; }}
+    .pal-row {{ display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 12px; }}
+    .pal-btn {{
+      border: 1.5px solid rgba(255,255,255,0.35); border-radius: 10px;
+      padding: 6px 9px; font-size: 11px; font-weight: 800; color: #fff;
+      background: rgba(255,255,255,0.07); cursor: pointer;
+    }}
+  </style>
+</head>
+<body>
+  <div id="esg-root">
+    <div id="rotate-overlay" class="show">
+      <div>
+        <div style="font-size:20px; font-weight:900; color:#00f5d4; margin-bottom:8px;">MODO HORIZONTAL RECOMENDADO</div>
+        <div style="font-size:13px; color:#cbd5e1; margin-bottom:14px;">Acuesta el teléfono para jugar VOLT: RUPTURA con ambos pulgares.</div>
+        <button class="chip" id="btn-rot-ok">Continuar así</button>
+      </div>
+    </div>
+
+    <div id="top-hud">
+      <div class="hud-group">
+        <span class="chip" style="border-color:#a3ff12; color:#a3ff12;">VOLT: RUPTURA · ESG</span>
+        <select class="chip" id="sel-sector"></select>
+        <button class="chip" id="btn-audio">Audio: ON</button>
+        <button class="chip" id="btn-workshop">Taller</button>
+        <button class="chip" id="btn-retry">Reiniciar [R]</button>
+      </div>
+      <div class="hud-group">
+        <span class="chip">
+          ⚡ <span id="lbl-energy">75%</span>
+          <span class="meter-wrap"><span class="meter-fill" id="bar-energy"></span></span>
+        </span>
+        <span class="chip" id="lbl-mult">x1</span>
+        <span class="chip" id="lbl-pct">0%</span>
+        <span class="chip" id="lbl-score">PTS 0</span>
+        <span class="chip" id="lbl-cores">💠 0</span>
+      </div>
+    </div>
+
+    <div id="workshop-drawer">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <strong style="color:#00f5d4; font-size:13px;">TALLER DE NÚCLEO</strong>
+        <button class="chip" id="btn-close-ws" style="padding:2px 8px;">✕</button>
+      </div>
+      <div style="font-size:11px; color:#94a3b8; margin-top:4px;">Paletas de energía:</div>
+      <div class="pal-row" id="pal-container"></div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button class="pal-btn" id="btn-up-pulse">+ Energía Pulso</button>
+        <button class="pal-btn" id="btn-up-shield">+ Salto Aéreo</button>
+      </div>
+      <div id="ws-msg" style="font-size:11px; color:#a3ff12; margin-top:8px;"></div>
+    </div>
+
+    <canvas id="volt-canvas"></canvas>
+
+    <div id="thumb-controls">
+      <button class="thumb-btn" id="btn-jump">SALTAR [ESPACIO]</button>
+      <button class="thumb-btn" id="btn-pulse">PULSO [SHIFT]</button>
+    </div>
+  </div>
+
+  <script>
+    const SECTORS = {sectors_meta};
+    let frame = {initial_state};
+    let profile = {profile_json};
+    let track = {audio_json};
+
+    const canvas = document.getElementById("volt-canvas");
+    const ctx = canvas.getContext("2d");
+    const selSector = document.getElementById("sel-sector");
+    SECTORS.forEach((sec) => {{
+      const opt = document.createElement("option");
+      opt.value = String(sec.id);
+      opt.textContent = `${{sec.title}} (${{sec.tier}})`;
+      selSector.appendChild(opt);
+    }});
+
+    let audioCtx = null;
+    let audioEnabled = true;
+    let noteCursor = 0;
+    let jumpHeld = false;
+    let lastTs = performance.now();
+    let pendingAction = "";
+
+    function ensureAudio() {{
+      if (!audioCtx) {{
+        const AudioCtor = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtor) audioCtx = new AudioCtor();
+      }}
+      if (audioCtx && audioCtx.state === "suspended") {{
+        audioCtx.resume().catch(() => {{}});
+      }}
+    }}
+
+    function playSynth(freq, dur = 0.09, wave = "triangle", vol = 0.05) {{
+      if (!audioEnabled || !audioCtx) return;
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = wave;
+      osc.frequency.setValueAtTime(freq, now);
+      gain.gain.setValueAtTime(vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + dur + 0.01);
+    }}
+
+    setInterval(() => {{
+      if (!audioEnabled || !audioCtx || audioCtx.state !== "running") return;
+      if (!frame || frame.state !== "playing" || (frame.operator && frame.operator.dead)) return;
+      const notes = (track && track.notes) || [];
+      if (!notes.length) return;
+      const n = notes[noteCursor % notes.length];
+      noteCursor++;
+      playSynth(n.freq, n.duration, n.wave, 0.04);
+    }}, 210);
+
+    function resizeCanvas() {{
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(window.innerWidth * dpr);
+      canvas.height = Math.floor(window.innerHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      postStep("", 0, window.innerWidth, window.innerHeight);
+    }}
+    window.addEventListener("resize", resizeCanvas);
+
+    function drawHorizonGrid(w, fy, camX, accent) {{
+      ctx.save();
+      ctx.strokeStyle = "rgba(0, 245, 212, 0.14)";
+      ctx.lineWidth = 1;
+      const spacing = 96;
+      const offset = -((camX * 0.25) % spacing);
+      for (let x = offset; x < w; x += spacing) {{
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, fy);
+        ctx.stroke();
+      }}
+      ctx.strokeStyle = accent || "#00f5d4";
+      ctx.lineWidth = 2;
+      for (let idx = 0; idx < 4; idx++) {{
+        const yLine = fy - 48 - (idx * 68);
+        if (yLine > 36) {{
+          ctx.globalAlpha = 0.08 + idx * 0.03;
+          ctx.beginPath();
+          ctx.moveTo(0, yLine);
+          ctx.lineTo(w, yLine);
+          ctx.stroke();
+        }}
+      }}
+      ctx.restore();
+    }}
+
+    function renderGame(f) {{
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const fy = f.viewport ? f.viewport.floor_y : h - 108;
+      const sec = f.sector || {{}};
+
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, fy);
+      skyGrad.addColorStop(0, sec.sky_top || "#050b1e");
+      skyGrad.addColorStop(1, sec.sky_bottom || "#0d1b4c");
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(0, 0, w, fy);
+
+      drawHorizonGrid(w, fy, f.cam_x || 0, sec.accent || "#00f5d4");
+
+      ctx.fillStyle = "#071129";
+      ctx.fillRect(0, fy, w, h - fy);
+      ctx.strokeStyle = sec.accent || "#00f5d4";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, fy);
+      ctx.lineTo(w, fy);
+      ctx.stroke();
+
+      const cam = f.cam_x || 0;
+
+      for (const tr of (f.trail || [])) {{
+        ctx.save();
+        ctx.globalAlpha = tr.alpha * 0.42;
+        ctx.fillStyle = tr.color || "#00bbf9";
+        ctx.fillRect(tr.x - tr.size * 0.5, tr.y - tr.size * 0.5, tr.size, tr.size);
+        ctx.restore();
+      }}
+
+      for (const sw of (f.shockwaves || [])) {{
+        ctx.save();
+        ctx.globalAlpha = sw.alpha;
+        ctx.strokeStyle = sw.color || "#00f5d4";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }}
+
+      for (const ent of (f.entities || [])) {{
+        const sx = ent.x - cam;
+        const sy = ent.y;
+        const sz = ent.size;
+        if (sx + sz * 2 < -60 || sx - sz * 2 > w + 60) continue;
+
+        if (ent.kind === "platform") {{
+          ctx.fillStyle = "rgba(10, 25, 62, 0.94)";
+          ctx.strokeStyle = "#00f5d4";
+          ctx.lineWidth = 2.5;
+          ctx.fillRect(sx, sy, sz, sz);
+          ctx.strokeRect(sx, sy, sz, sz);
+        }} else if (ent.kind === "barrier_red") {{
+          ctx.fillStyle = "rgba(255, 42, 109, 0.28)";
+          ctx.strokeStyle = "#ff2a6d";
+          ctx.lineWidth = 2.5;
+          ctx.fillRect(sx + 4, sy + 2, sz - 8, sz - 4);
+          ctx.strokeRect(sx + 4, sy + 2, sz - 8, sz - 4);
+        }} else if (ent.kind === "laser_spike") {{
+          ctx.fillStyle = ent.disabled ? "#64748b" : "#ff2a6d";
+          ctx.beginPath();
+          ctx.moveTo(sx + sz * 0.15, sy + sz);
+          ctx.lineTo(sx + sz * 0.50, sy + sz * 0.20);
+          ctx.lineTo(sx + sz * 0.85, sy + sz);
+          ctx.closePath();
+          ctx.fill();
+        }} else if (ent.kind === "plasma_mine") {{
+          ctx.fillStyle = ent.disabled ? "#64748b" : "#ff2a6d";
+          ctx.beginPath();
+          ctx.arc(sx + sz * 0.5, sy + sz * 0.5, sz * 0.34, 0, Math.PI * 2);
+          ctx.fill();
+        }} else if (ent.kind === "surge_zone") {{
+          const active = Boolean(ent.hazard_active);
+          const warn = Number(ent.surge_warning || 0);
+          ctx.save();
+          ctx.fillStyle = active ? "rgba(255, 42, 109, 0.32)" : `rgba(255, 209, 102, ${{0.06 + warn * 0.16}})`;
+          ctx.fillRect(sx + 4, sy - sz * 2.2, sz - 8, sz * 3.2);
+          ctx.restore();
+        }} else if (ent.kind === "gold_core") {{
+          ctx.fillStyle = ent.collected ? "rgba(255, 209, 102, 0.2)" : "#ffd166";
+          ctx.beginPath();
+          ctx.arc(sx + sz * 0.5, sy + sz * 0.5, sz * 0.30, 0, Math.PI * 2);
+          ctx.fill();
+        }} else if (ent.kind === "shield_cell") {{
+          ctx.strokeStyle = "#00f5d4";
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(sx + sz * 0.5, sy + sz * 0.5, sz * 0.32, 0, Math.PI * 2);
+          ctx.stroke();
+        }} else if (ent.kind === "overdrive_cell") {{
+          ctx.fillStyle = "#a3ff12";
+          ctx.beginPath();
+          ctx.arc(sx + sz * 0.5, sy + sz * 0.5, sz * 0.28, 0, Math.PI * 2);
+          ctx.fill();
+        }} else if (ent.kind === "jump_pad") {{
+          ctx.fillStyle = "#00f5d4";
+          ctx.fillRect(sx + 6, sy + sz * 0.72, sz - 12, sz * 0.28);
+        }}
+      }}
+
+      const boss = f.boss;
+      if (boss && boss.active && !boss.defeated) {{
+        const bx = boss.screen_x;
+        const by = boss.y;
+        ctx.save();
+        ctx.fillStyle = "#1b0b38";
+        ctx.strokeStyle = "#ff2a6d";
+        ctx.lineWidth = 3;
+        ctx.fillRect(bx, by, 84, 84);
+        ctx.strokeRect(bx, by, 84, 84);
+        ctx.fillStyle = "#ffd166";
+        ctx.beginPath();
+        ctx.arc(bx + 42, by + 42, 18, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(255,255,255,0.2)";
+        ctx.fillRect(bx, by - 14, 84, 7);
+        ctx.fillStyle = "#ff2a6d";
+        ctx.fillRect(bx, by - 14, 84 * (boss.hp / Math.max(1, boss.max_hp)), 7);
+        for (const pr of (boss.projectiles || [])) {{
+          ctx.fillStyle = "#ff2a6d";
+          ctx.beginPath();
+          ctx.arc(pr.x - cam, pr.y, pr.radius || 11, 0, Math.PI * 2);
+          ctx.fill();
+        }}
+        ctx.restore();
+      }}
+
+      const op = f.operator;
+      if (op && !op.dead) {{
+        ctx.save();
+        ctx.translate(op.x + op.size * 0.5, op.y + op.size * 0.5);
+        ctx.rotate(op.rotation || 0);
+        ctx.fillStyle = op.hull_color || "#a3ff12";
+        ctx.strokeStyle = "#050b1e";
+        ctx.lineWidth = 2.5;
+        ctx.fillRect(-op.size * 0.5, -op.size * 0.5, op.size, op.size);
+        ctx.strokeRect(-op.size * 0.5, -op.size * 0.5, op.size, op.size);
+        ctx.fillStyle = op.core_color || "#00f5d4";
+        ctx.fillRect(-op.size * 0.18, -op.size * 0.18, op.size * 0.36, op.size * 0.36);
+        ctx.restore();
+
+        if (op.shield_active) {{
+          ctx.save();
+          ctx.strokeStyle = "#00f5d4";
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(op.x + op.size * 0.5, op.y + op.size * 0.5, op.size * 0.75, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }}
+      }}
+
+      for (const pt of (f.particles || [])) {{
+        ctx.save();
+        ctx.globalAlpha = pt.alpha;
+        ctx.fillStyle = pt.color;
+        ctx.fillRect(pt.x - pt.size * 0.5, pt.y - pt.size * 0.5, pt.size, pt.size);
+        ctx.restore();
+      }}
+
+      const pctE = op ? Math.round((op.energy / Math.max(1, op.max_energy)) * 100) : 0;
+      document.getElementById("lbl-energy").textContent = pctE + "%";
+      document.getElementById("bar-energy").style.width = pctE + "%";
+      document.getElementById("lbl-mult").textContent = "x" + ((op && op.multiplier) || 1);
+      document.getElementById("lbl-pct").textContent = (f.progress_pct || 0) + "%";
+      document.getElementById("lbl-score").textContent = "PTS " + (f.score || 0);
+      document.getElementById("lbl-cores").textContent = "💠 " + (f.cores_bank || 0);
+    }}
+
+    function renderWorkshop() {{
+      const wrap = document.getElementById("pal-container");
+      wrap.innerHTML = "";
+      const lo = (profile && profile.loadout) || {{}};
+      for (const pal of ((profile && profile.palettes) || [])) {{
+        const btn = document.createElement("button");
+        btn.className = "pal-btn";
+        const active = lo.hull_color === pal.hull;
+        btn.style.borderColor = active ? "#a3ff12" : pal.hull;
+        btn.textContent = `${{pal.name}}${{pal.cost ? ` (${{pal.cost}}💠)` : ""}}`;
+        btn.onclick = async () => {{
+          const r = await fetch("/api/volt/workshop", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ op: "palette", palette_id: pal.id }})
+          }});
+          const res = await r.json();
+          if (res.ok) {{
+            profile = res.save;
+            document.getElementById("ws-msg").textContent = `Activada: ${{pal.name}}`;
+            renderWorkshop();
+          }} else {{
+            document.getElementById("ws-msg").textContent = "Faltan núcleos para esta paleta.";
+          }}
+        }};
+        wrap.appendChild(btn);
+      }}
+    }}
+
+    async function postStep(action, dt = 1 / 60, vw = null, vh = null) {{
+      const payload = {{ action, dt }};
+      if (vw && vh) {{ payload.viewport_w = vw; payload.viewport_h = vh; }}
+      try {{
+        const r = await fetch("/api/volt/step", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify(payload)
+        }});
+        if (r.ok) {{
+          frame = await r.json();
+          renderGame(frame);
+        }}
+      }} catch (_) {{}}
+    }}
+
+    function mainLoop(now) {{
+      const dt = Math.min(0.05, (now - lastTs) / 1000);
+      lastTs = now;
+      const act = pendingAction || (jumpHeld ? "jump" : "");
+      pendingAction = "";
+      postStep(act, dt);
+      requestAnimationFrame(mainLoop);
+    }}
+
+    resizeCanvas();
+    renderGame(frame);
+    renderWorkshop();
+    requestAnimationFrame(mainLoop);
+
+    document.getElementById("btn-rot-ok").onclick = () => {{
+      ensureAudio();
+      document.getElementById("rotate-overlay").classList.remove("show");
+    }};
+    document.getElementById("btn-audio").onclick = () => {{
+      ensureAudio();
+      audioEnabled = !audioEnabled;
+      document.getElementById("btn-audio").textContent = `Audio: ${{audioEnabled ? "ON" : "OFF"}}`;
+    }};
+    document.getElementById("btn-workshop").onclick = () => {{
+      document.getElementById("workshop-drawer").classList.toggle("open");
+    }};
+    document.getElementById("btn-close-ws").onclick = () => {{
+      document.getElementById("workshop-drawer").classList.remove("open");
+    }};
+    document.getElementById("btn-up-pulse").onclick = async () => {{
+      const r = await fetch("/api/volt/workshop", {{
+        method: "POST", headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ op: "upgrade", stat: "pulse" }})
+      }});
+      const res = await r.json();
+      document.getElementById("ws-msg").textContent = res.ok ? `Pulso Nv.${{res.level}}` : "No alcanza o nivel máximo.";
+    }};
+    document.getElementById("btn-up-shield").onclick = async () => {{
+      const r = await fetch("/api/volt/workshop", {{
+        method: "POST", headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ op: "upgrade", stat: "shield" }})
+      }});
+      const res = await r.json();
+      document.getElementById("ws-msg").textContent = res.ok ? `Salto Aéreo Nv.${{res.level}}` : "No alcanza o nivel máximo.";
+    }};
+    document.getElementById("btn-retry").onclick = () => {{ pendingAction = "retry"; }};
+    selSector.onchange = () => {{
+      ensureAudio();
+      postStep("select_sector", 0.016);
+      fetch("/api/volt/step", {{
+        method: "POST", headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ action: "select_sector", sector_id: Number(selSector.value), dt: 0.016 }})
+      }}).then((r) => r.json()).then((d) => {{ frame = d; renderGame(frame); }});
+    }};
+
+    const bJump = document.getElementById("btn-jump");
+    const bPulse = document.getElementById("btn-pulse");
+    bJump.addEventListener("pointerdown", (e) => {{
+      e.preventDefault(); ensureAudio(); jumpHeld = true; pendingAction = "jump";
+      playSynth(520, 0.08, "square", 0.05);
+    }});
+    window.addEventListener("pointerup", () => {{ jumpHeld = false; }});
+    bPulse.addEventListener("pointerdown", (e) => {{
+      e.preventDefault(); ensureAudio(); pendingAction = "pulse";
+      playSynth(280, 0.14, "sawtooth", 0.06);
+    }});
+
+    window.addEventListener("keydown", (e) => {{
+      if (["Space", "ArrowUp", "KeyW"].includes(e.code)) {{
+        e.preventDefault(); ensureAudio();
+        if (!jumpHeld) pendingAction = "jump";
+        jumpHeld = true;
+      }} else if (["ShiftLeft", "ShiftRight", "KeyE", "KeyJ", "Enter"].includes(e.code)) {{
+        e.preventDefault(); ensureAudio(); pendingAction = "pulse";
+      }} else if (e.code === "KeyR") {{
+        pendingAction = "retry";
+      }} else if (["Digit1", "Digit2", "Digit3", "Digit4"].includes(e.code)) {{
+        const sid = Number(e.code.replace("Digit", ""));
+        selSector.value = String(sid);
+        fetch("/api/volt/step", {{
+          method: "POST", headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ action: "select_sector", sector_id: sid, dt: 0.016 }})
+        }}).then((r) => r.json()).then((d) => {{ frame = d; renderGame(frame); }});
+      }}
+    }});
+    window.addEventListener("keyup", (e) => {{
+      if (["Space", "ArrowUp", "KeyW"].includes(e.code)) {{
+        jumpHeld = false;
+        pendingAction = "release_jump";
+      }}
+    }});
+  </script>
+</body>
+</html>
+"""
+    return Response(html_view, mimetype="text/html; charset=utf-8")
