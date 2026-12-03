@@ -1780,3 +1780,420 @@ def volt_esg_index() -> Response:
 </html>
 """
     return Response(html_view, mimetype="text/html; charset=utf-8")
+
+
+class VoltAccountManager:
+    def __init__(self, accounts_path: str = "volt_esg_accounts.json"):
+        self.accounts_path = str(accounts_path)
+        self.accounts: Dict[str, Dict[str, Any]] = {}
+        self.active_email: str = "invitado@volt.esg"
+        self.load_accounts()
+
+    @staticmethod
+    def normalize_email(raw_email: str) -> str:
+        cleaned = str(raw_email or "").strip().lower()
+        if "@" not in cleaned or "." not in cleaned.split("@")[-1]:
+            return ""
+        if len(cleaned) < 5 or len(cleaned) > 120 or " " in cleaned:
+            return ""
+        return cleaned
+
+    def load_accounts(self) -> None:
+        if not self.accounts_path or not os.path.exists(self.accounts_path):
+            return
+        try:
+            with open(self.accounts_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                self.accounts = data
+        except Exception:
+            pass
+
+    def save_accounts(self) -> None:
+        if not self.accounts_path:
+            return
+        try:
+            with open(self.accounts_path, "w", encoding="utf-8") as fh:
+                json.dump(self.accounts, fh, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _default_record(self, email: str, alias: str = "") -> Dict[str, Any]:
+        nickname = str(alias or "").strip()[:24]
+        if not nickname:
+            nickname = email.split("@")[0][:18].upper()
+        return {
+            "email": email,
+            "alias": nickname,
+            "best_score": 0,
+            "total_cores": 0,
+            "unlocked_sectors": [1],
+            "cleared_sectors": [],
+            "runs_played": 0,
+            "loadout": {
+                "hull_color": "#a3ff12",
+                "core_color": "#00f5d4",
+                "trail_color": "#00bbf9",
+                "pulse_level": 1,
+                "shield_level": 1,
+            },
+        }
+
+    def login_or_register(self, raw_email: str, alias: str = "") -> Dict[str, Any]:
+        email = self.normalize_email(raw_email)
+        if not email:
+            return {"ok": False, "reason": "invalid_email"}
+        is_new = email not in self.accounts
+        if is_new:
+            self.accounts[email] = self._default_record(email, alias=alias)
+        elif alias and str(alias).strip():
+            self.accounts[email]["alias"] = str(alias).strip()[:24]
+        self.active_email = email
+        self.apply_account_to_runtime(email)
+        self.save_accounts()
+        return {
+            "ok": True,
+            "is_new": is_new,
+            "account": self.accounts[email],
+        }
+
+    def apply_account_to_runtime(self, email: str) -> None:
+        rec = self.accounts.get(email)
+        if not rec:
+            return
+        ESG_SAVE.data["best_score"] = int(rec.get("best_score", 0))
+        ESG_SAVE.data["total_cores"] = int(rec.get("total_cores", 0))
+        ESG_SAVE.data["unlocked_sectors"] = list(rec.get("unlocked_sectors", [1]))
+        ESG_SAVE.data["cleared_sectors"] = list(rec.get("cleared_sectors", []))
+        if isinstance(rec.get("loadout"), dict):
+            ESG_SAVE.data["loadout"].update(rec["loadout"])
+        VOLT_GAME.best_score = int(rec.get("best_score", 0))
+        VOLT_GAME.cores_bank = int(rec.get("total_cores", 0))
+        VOLT_GAME.sectors_cleared = list(rec.get("cleared_sectors", []))
+        ESG_SAVE.apply_loadout(VOLT_GAME)
+        ESG_SAVE.save_to_disk()
+
+    def sync_active_account(self) -> Dict[str, Any]:
+        ESG_SAVE.sync_from_core(VOLT_GAME)
+        if self.active_email not in self.accounts:
+            self.accounts[self.active_email] = self._default_record(self.active_email)
+        rec = self.accounts[self.active_email]
+        rec["best_score"] = max(int(rec.get("best_score", 0)), int(VOLT_GAME.best_score))
+        rec["total_cores"] = int(VOLT_GAME.cores_bank)
+        rec["unlocked_sectors"] = list(ESG_SAVE.data.get("unlocked_sectors", [1]))
+        rec["cleared_sectors"] = list(ESG_SAVE.data.get("cleared_sectors", []))
+        rec["loadout"] = dict(ESG_SAVE.data.get("loadout", {}))
+        self.save_accounts()
+        return rec
+
+    def current_account(self) -> Dict[str, Any]:
+        if self.active_email not in self.accounts:
+            self.accounts[self.active_email] = self._default_record(self.active_email, alias="INVITADO")
+        return self.accounts[self.active_email]
+
+
+ESG_ACCOUNTS = VoltAccountManager()
+ESG_ACCOUNTS.current_account()
+
+
+def _wire_account_sync() -> None:
+    def _sync_handler(*_args: Any) -> None:
+        ESG_ACCOUNTS.sync_active_account()
+
+    VOLT_GAME.subscribe("crash", _sync_handler)
+    VOLT_GAME.subscribe("sector_cleared", _sync_handler)
+    VOLT_GAME.subscribe("boss_destroyed", _sync_handler)
+
+
+_wire_account_sync()
+
+
+VOLT_GAME_GUIDE: Dict[str, Any] = {
+    "title": "Cómo jugar VOLT: RUPTURA · Exelsos y Studios Games",
+    "orientation": "Juega con el teléfono acostado (modo horizontal) o en computadora a pantalla completa.",
+    "controls": [
+        {"action": "Saltar / Doble salto", "mobile": "Pulgar izquierdo (SALTAR)", "pc": "Espacio / W / Flecha Arriba"},
+        {"action": "Pulso de Sobrecarga", "mobile": "Pulgar derecho (PULSO)", "pc": "Shift / E / J / Enter"},
+        {"action": "Reiniciar intento", "mobile": "Botón Reiniciar", "pc": "Tecla R"},
+        {"action": "Cambiar sector rápido", "mobile": "Selector superior", "pc": "Teclas 1 a 4"},
+    ],
+    "rules": [
+        "Tu Operador avanza automáticamente en vista lateral 2D; calcula saltos y pulsos al ritmo del sector.",
+        "Energía (⚡): se recarga sola y sube con Núcleos Dorados (💠) o al romper barreras rojas con el Pulso.",
+        "Pulso de Sobrecarga: destruye barreras rojas, apaga pinchos/minas cercanos por unos segundos y daña al Jefe.",
+        "Zonas de Sobrecarga: primero parpadean avisando; luego descargan energía letal.",
+        "Cuenta por correo: vincula tu correo electrónico para guardar récord, núcleos, sectores desbloqueados y mejoras del Taller.",
+    ],
+}
+
+
+@app.route("/api/volt/guide")
+def volt_guide_api() -> Response:
+    return jsonify(VOLT_GAME_GUIDE)
+
+
+@app.route("/api/volt/account", methods=["GET", "POST"])
+def volt_account_api() -> Response:
+    if request.method == "GET":
+        rec = ESG_ACCOUNTS.sync_active_account()
+        return jsonify({
+            "ok": True,
+            "active_email": ESG_ACCOUNTS.active_email,
+            "account": rec,
+            "total_registered": len(ESG_ACCOUNTS.accounts),
+        })
+
+    body = request.get_json(silent=True) or {}
+    mode = str(body.get("mode", "login")).strip()
+    if mode == "guest":
+        res = ESG_ACCOUNTS.login_or_register("invitado@volt.esg", alias="INVITADO")
+        return jsonify(res)
+
+    email = str(body.get("email", "")).strip()
+    alias = str(body.get("alias", "")).strip()
+    res = ESG_ACCOUNTS.login_or_register(email, alias=alias)
+    return jsonify(res)
+
+
+@app.route("/play")
+def volt_esg_portal() -> Response:
+    sectors_meta = json.dumps([s.meta() for s in VOLT_SECTORS])
+    guide_json = json.dumps(VOLT_GAME_GUIDE)
+    account_json = json.dumps(ESG_ACCOUNTS.current_account())
+    portal_html = f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>VOLT: RUPTURA · Exelsos y Studios Games</title>
+  <style>
+    * {{ box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }}
+    html, body {{
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #050b1e; color: #ffffff;
+      font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+    }}
+    #frame-host {{ position: fixed; inset: 0; width: 100vw; height: 100vh; border: 0; z-index: 1; }}
+    #start-portal {{
+      position: fixed; inset: 0; z-index: 40;
+      background: radial-gradient(circle at 22% 18%, rgba(0, 245, 212, 0.18), transparent 44%),
+                  radial-gradient(circle at 82% 80%, rgba(163, 255, 18, 0.15), transparent 46%),
+                  linear-gradient(135deg, #04091a 0%, #0b1844 55%, #07112e 100%);
+      display: flex; align-items: center; justify-content: center; padding: 14px;
+    }}
+    #start-portal.hidden {{ display: none; }}
+    .portal-grid {{
+      width: min(940px, 100%); max-height: 94vh; overflow-y: auto;
+      display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px;
+      background: rgba(6, 14, 38, 0.92);
+      border: 2px solid rgba(0, 245, 212, 0.55);
+      border-radius: 20px; padding: 18px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.65);
+    }}
+    @media (max-width: 720px) {{
+      .portal-grid {{ grid-template-columns: 1fr; padding: 14px; }}
+    }}
+    .card {{
+      background: rgba(11, 24, 62, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 14px; padding: 14px;
+    }}
+    .studio-tag {{
+      display: inline-block; font-size: 10px; font-weight: 900; letter-spacing: 1.2px;
+      color: #050b1e; background: #00f5d4; border-radius: 999px; padding: 3px 10px;
+    }}
+    h1 {{
+      margin: 8px 0 4px; font-size: clamp(24px, 4vw, 34px); line-height: 1.05;
+      color: #a3ff12; letter-spacing: 0.8px;
+    }}
+    .sub {{ font-size: 12px; color: #cbd5e1; line-height: 1.45; margin-bottom: 12px; }}
+    .field-lbl {{ display: block; font-size: 11px; font-weight: 800; color: #00f5d4; margin: 8px 0 4px; }}
+    input.volt-in, select.volt-in {{
+      width: 100%; padding: 9px 11px; border-radius: 10px;
+      border: 1.5px solid rgba(0, 245, 212, 0.45);
+      background: rgba(4, 10, 28, 0.92); color: #ffffff;
+      font-size: 13px; font-weight: 700; outline: none;
+    }}
+    .btn-row {{ display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }}
+    .btn-main {{
+      flex: 1; min-width: 130px; padding: 11px 14px; border-radius: 12px;
+      border: 0; font-size: 13px; font-weight: 900; cursor: pointer;
+      background: linear-gradient(90deg, #a3ff12 0%, #00f5d4 100%);
+      color: #04101f;
+    }}
+    .btn-sec {{
+      padding: 10px 12px; border-radius: 12px;
+      border: 1.5px solid rgba(0, 245, 212, 0.5);
+      background: rgba(255, 255, 255, 0.06); color: #ffffff;
+      font-size: 12px; font-weight: 800; cursor: pointer;
+    }}
+    .stat-strip {{
+      display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px;
+    }}
+    .stat-pill {{
+      background: rgba(4, 10, 28, 0.85); border: 1px solid rgba(255, 209, 102, 0.4);
+      border-radius: 10px; padding: 6px 10px; font-size: 11px; font-weight: 800; color: #ffd166;
+    }}
+    .guide-list {{ margin: 8px 0 0; padding-left: 16px; font-size: 11.5px; color: #e2e8f0; line-height: 1.45; }}
+    .guide-list li {{ margin-bottom: 5px; }}
+    #floating-menu-btn {{
+      position: fixed; bottom: 84px; left: 16px; z-index: 35;
+      background: rgba(6, 14, 38, 0.9); border: 1.5px solid #ffd166;
+      color: #ffd166; border-radius: 999px; padding: 6px 12px;
+      font-size: 11px; font-weight: 900; cursor: pointer;
+    }}
+  </style>
+</head>
+<body>
+  <iframe id="frame-host" src="/" title="VOLT: RUPTURA"></iframe>
+  <button id="floating-menu-btn">Cuenta / Guía</button>
+
+  <div id="start-portal">
+    <div class="portal-grid">
+      <div class="card">
+        <span class="studio-tag">EXELSOS Y STUDIOS GAMES</span>
+        <h1>VOLT: RUPTURA</h1>
+        <div class="sub">
+          Acción táctica 2D en modo horizontal para teléfono acostado y PC.
+          Vincula tu correo electrónico para guardar tu récord, núcleos y mejoras.
+        </div>
+
+        <label class="field-lbl" for="in-email">Correo electrónico de jugador</label>
+        <input class="volt-in" id="in-email" type="email" placeholder="jugador@correo.com" />
+
+        <label class="field-lbl" for="in-alias">Nombre o etiqueta de Operador (opcional)</label>
+        <input class="volt-in" id="in-alias" type="text" maxlength="24" placeholder="OPERADOR-01" />
+
+        <label class="field-lbl" for="in-sector">Sector de despliegue</label>
+        <select class="volt-in" id="in-sector"></select>
+
+        <div class="btn-row">
+          <button class="btn-main" id="btn-enter-game">ENTRAR Y JUGAR</button>
+          <button class="btn-sec" id="btn-guest-game">Modo Invitado</button>
+        </div>
+
+        <div class="stat-strip" id="acc-stats"></div>
+        <div id="acc-msg" style="font-size:11.5px; color:#00f5d4; margin-top:8px; font-weight:700;"></div>
+      </div>
+
+      <div class="card">
+        <div style="font-size:13px; font-weight:900; color:#00f5d4;">AJUSTES Y GUÍA DE COMBATE</div>
+        <div style="font-size:11px; color:#94a3b8; margin-top:3px;" id="guide-orient"></div>
+        <ul class="guide-list" id="guide-controls"></ul>
+        <div style="font-size:12px; font-weight:900; color:#a3ff12; margin-top:10px;">Mecánicas del Sector</div>
+        <ul class="guide-list" id="guide-rules"></ul>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const PORTAL_SECTORS = {sectors_meta};
+    const PORTAL_GUIDE = {guide_json};
+    let activeAccount = {account_json};
+
+    const selSec = document.getElementById("in-sector");
+    PORTAL_SECTORS.forEach((s) => {{
+      const o = document.createElement("option");
+      o.value = String(s.id);
+      o.textContent = `${{s.title}} · ${{s.tier}} (${{s.bpm}} BPM)`;
+      selSec.appendChild(o);
+    }});
+
+    document.getElementById("guide-orient").textContent = PORTAL_GUIDE.orientation || "";
+    const ulCtrl = document.getElementById("guide-controls");
+    (PORTAL_GUIDE.controls || []).forEach((c) => {{
+      const li = document.createElement("li");
+      li.innerHTML = `<strong>${{c.action}}:</strong> Móvil: ${{c.mobile}} | PC: ${{c.pc}}`;
+      ulCtrl.appendChild(li);
+    }});
+    const ulRules = document.getElementById("guide-rules");
+    (PORTAL_GUIDE.rules || []).forEach((r) => {{
+      const li = document.createElement("li");
+      li.textContent = r;
+      ulRules.appendChild(li);
+    }});
+
+    function paintAccountStats(acc) {{
+      if (!acc) return;
+      if (acc.email && acc.email !== "invitado@volt.esg") {{
+        document.getElementById("in-email").value = acc.email;
+      }}
+      if (acc.alias) {{
+        document.getElementById("in-alias").value = acc.alias;
+      }}
+      const box = document.getElementById("acc-stats");
+      box.innerHTML = `
+        <span class="stat-pill">Operador: ${{acc.alias || "INVITADO"}}</span>
+        <span class="stat-pill">Récord: ${{acc.best_score || 0}}</span>
+        <span class="stat-pill">Núcleos: 💠 ${{acc.total_cores || 0}}</span>
+        <span class="stat-pill">Sectores: ${{(acc.unlocked_sectors || [1]).length}}</span>
+      `;
+    }}
+    paintAccountStats(activeAccount);
+
+    async function launchWithSector(sid) {{
+      await fetch("/api/volt/step", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ action: "select_sector", sector_id: Number(sid || 1), dt: 0.016 }})
+      }});
+      const host = document.getElementById("frame-host");
+      host.src = "/?t=" + Date.now();
+      document.getElementById("start-portal").classList.add("hidden");
+    }}
+
+    document.getElementById("btn-enter-game").onclick = async () => {{
+      const email = document.getElementById("in-email").value.trim();
+      const alias = document.getElementById("in-alias").value.trim();
+      const msg = document.getElementById("acc-msg");
+      if (!email) {{
+        msg.style.color = "#ff2a6d";
+        msg.textContent = "Escribe tu correo electrónico o entra en Modo Invitado.";
+        return;
+      }}
+      const r = await fetch("/api/volt/account", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ mode: "login", email, alias }})
+      }});
+      const data = await r.json();
+      if (!data.ok) {{
+        msg.style.color = "#ff2a6d";
+        msg.textContent = "Correo no válido. Verifica el formato (ej: usuario@correo.com).";
+        return;
+      }}
+      activeAccount = data.account;
+      paintAccountStats(activeAccount);
+      msg.style.color = "#a3ff12";
+      msg.textContent = data.is_new ? "Cuenta creada y vinculada." : "Progreso cargado.";
+      await launchWithSector(selSec.value);
+    }};
+
+    document.getElementById("btn-guest-game").onclick = async () => {{
+      const r = await fetch("/api/volt/account", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ mode: "guest" }})
+      }});
+      const data = await r.json();
+      if (data.ok) {{
+        activeAccount = data.account;
+        paintAccountStats(activeAccount);
+      }}
+      await launchWithSector(selSec.value);
+    }};
+
+    document.getElementById("floating-menu-btn").onclick = async () => {{
+      const r = await fetch("/api/volt/account");
+      const data = await r.json();
+      if (data.ok && data.account) {{
+        activeAccount = data.account;
+        paintAccountStats(activeAccount);
+      }}
+      document.getElementById("start-portal").classList.remove("hidden");
+    }};
+  </script>
+</body>
+</html>
+"""
+    return Response(portal_html, mimetype="text/html; charset=utf-8")
