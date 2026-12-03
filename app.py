@@ -2733,3 +2733,616 @@ def volt_esg_hud_pro() -> Response:
 </html>
 """
     return Response(pro_html, mimetype="text/html; charset=utf-8")
+
+
+import threading
+import traceback
+
+
+class VoltErrorLogBook:
+    def __init__(self, max_entries: int = 160, log_file_path: str = "volt_esg_runtime.log"):
+        self.max_entries = max(30, int(max_entries))
+        self.log_file_path = str(log_file_path)
+        self.entries: List[Dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def record(self, level: str, source: str, message: str, detail: str = "") -> Dict[str, Any]:
+        entry = {
+            "ts": int(time.time()),
+            "level": str(level or "INFO").upper(),
+            "source": str(source or "volt_core"),
+            "message": str(message or ""),
+            "detail": str(detail or "")[:450],
+        }
+        with self._lock:
+            self.entries.append(entry)
+            if len(self.entries) > self.max_entries:
+                self.entries = self.entries[-self.max_entries:]
+            if self.log_file_path:
+                try:
+                    with open(self.log_file_path, "a", encoding="utf-8") as fh:
+                        fh.write(
+                            f"[{entry['ts']}] [{entry['level']}] [{entry['source']}] "
+                            f"{entry['message']} {entry['detail']}\n"
+                        )
+                except Exception:
+                    pass
+        return entry
+
+    def capture_exception(self, source: str, exc: BaseException) -> Dict[str, Any]:
+        tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-420:]
+        return self.record("ERROR", source, f"{type(exc).__name__}: {exc}", tb_text)
+
+    def recent(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(reversed(self.entries[-max(1, int(limit)):]))
+
+
+class VoltSectorIntelEngine:
+    def __init__(self, core: VoltRupturaCore, accounts: VoltAccountManager, retention: VoltRetentionEngine):
+        self.core = core
+        self.accounts = accounts
+        self.retention = retention
+        self.sector_records: Dict[int, Dict[str, Any]] = {}
+        self._init_sector_records()
+        self._bind_intel_events()
+
+    def _init_sector_records(self) -> None:
+        for sec in VOLT_SECTORS:
+            sid = int(sec.sector_id)
+            self.sector_records[sid] = {
+                "sector_id": sid,
+                "title": sec.title,
+                "tier": sec.tier,
+                "bpm": sec.bpm,
+                "attempts": 0,
+                "best_score": 0,
+                "best_pct": 0,
+                "clears": 0,
+                "bosses_downed": 0,
+                "last_outcome": "unplayed",
+                "last_updated": 0,
+            }
+
+    def _active_sector_id(self) -> int:
+        if self.core.sector is not None:
+            return int(self.core.sector.sector_id)
+        return 1
+
+    def _bind_intel_events(self) -> None:
+        self.core.subscribe("sector_start", self._on_sector_start)
+        self.core.subscribe("boss_destroyed", self._on_boss_destroyed)
+        self.core.subscribe("crash", self._on_crash)
+        self.core.subscribe("sector_cleared", self._on_sector_cleared)
+
+    def _on_sector_start(self, sector: VoltSectorMap) -> None:
+        sid = int(sector.sector_id)
+        if sid not in self.sector_records:
+            self._init_sector_records()
+        rec = self.sector_records[sid]
+        rec["attempts"] = int(rec.get("attempts", 0)) + 1
+        rec["last_updated"] = int(time.time())
+
+    def _on_boss_destroyed(self, _boss_name: str) -> None:
+        sid = self._active_sector_id()
+        rec = self.sector_records.get(sid)
+        if rec:
+            rec["bosses_downed"] = int(rec.get("bosses_downed", 0)) + 1
+            rec["last_updated"] = int(time.time())
+
+    def _on_crash(self, final_score: int) -> None:
+        sid = self._active_sector_id()
+        rec = self.sector_records.get(sid)
+        if rec:
+            rec["best_score"] = max(int(rec.get("best_score", 0)), int(final_score))
+            rec["best_pct"] = max(int(rec.get("best_pct", 0)), int(self.core.progress_pct))
+            rec["last_outcome"] = "crash"
+            rec["last_updated"] = int(time.time())
+
+    def _on_sector_cleared(self, sec_id: int) -> None:
+        sid = int(sec_id)
+        rec = self.sector_records.get(sid)
+        if rec:
+            rec["best_score"] = max(int(rec.get("best_score", 0)), int(self.core.score))
+            rec["best_pct"] = 100
+            rec["clears"] = int(rec.get("clears", 0)) + 1
+            rec["last_outcome"] = "cleared"
+            rec["last_updated"] = int(time.time())
+
+    def build_matrix(self) -> List[Dict[str, Any]]:
+        unlocked = set(int(x) for x in ESG_SAVE.data.get("unlocked_sectors", [1]))
+        cleared = set(int(x) for x in ESG_SAVE.data.get("cleared_sectors", []))
+        rows: List[Dict[str, Any]] = []
+        for sec in VOLT_SECTORS:
+            sid = int(sec.sector_id)
+            rec = self.sector_records.get(sid, {})
+            is_unlocked = (sid == 1) or (sid in unlocked) or ((sid - 1) in cleared)
+            rows.append({
+                "sector_id": sid,
+                "title": sec.title,
+                "tier": sec.tier,
+                "bpm": sec.bpm,
+                "base_speed": round(sec.base_speed, 1),
+                "accent": sec.accent,
+                "unlocked": is_unlocked,
+                "cleared": sid in cleared,
+                "attempts": int(rec.get("attempts", 0)),
+                "best_score": int(rec.get("best_score", 0)),
+                "best_pct": int(rec.get("best_pct", 0)),
+                "clears": int(rec.get("clears", 0)),
+                "bosses_downed": int(rec.get("bosses_downed", 0)),
+                "last_outcome": str(rec.get("last_outcome", "unplayed")),
+            })
+        return rows
+
+    def build_leaderboard_snapshot(self) -> Dict[str, Any]:
+        acc = self.accounts.current_account()
+        active_email = str(acc.get("email", "invitado@volt.esg"))
+        active_alias = str(acc.get("alias", "INVITADO"))
+        active_best = max(int(acc.get("best_score", 0)), int(self.core.best_score))
+        active_cores = max(int(acc.get("total_cores", 0)), int(self.core.cores_bank))
+        active_clears = len(acc.get("cleared_sectors", self.core.sectors_cleared))
+
+        entries: List[Dict[str, Any]] = [
+            {
+                "alias": active_alias,
+                "email_masked": self._mask_email(active_email),
+                "best_score": active_best,
+                "total_cores": active_cores,
+                "cleared_count": active_clears,
+                "is_current": True,
+            },
+            {
+                "alias": "NEXUS-ALPHA",
+                "email_masked": "n***@volt.esg",
+                "best_score": 4850,
+                "total_cores": 64,
+                "cleared_count": 3,
+                "is_current": False,
+            },
+            {
+                "alias": "KINETIC-09",
+                "email_masked": "k***@volt.esg",
+                "best_score": 3420,
+                "total_cores": 42,
+                "cleared_count": 2,
+                "is_current": False,
+            },
+            {
+                "alias": "ARC-DRIFTER",
+                "email_masked": "a***@volt.esg",
+                "best_score": 2190,
+                "total_cores": 28,
+                "cleared_count": 1,
+                "is_current": False,
+            },
+        ]
+        entries.sort(key=lambda item: (-int(item["best_score"]), -int(item["total_cores"])))
+        for idx, item in enumerate(entries):
+            item["rank"] = idx + 1
+
+        return {
+            "entries": entries,
+            "sector_matrix": self.build_matrix(),
+            "stats": {
+                "best_combo": self.retention.best_combo,
+                "total_pulses": self.retention.total_pulses,
+                "total_jumps": self.retention.total_jumps,
+                "runs_logged": len(self.retention.run_history),
+            },
+        }
+
+    @staticmethod
+    def _mask_email(email: str) -> str:
+        clean = str(email or "").strip().lower()
+        if "@" not in clean:
+            return "invitado@volt.esg"
+        local, domain = clean.split("@", 1)
+        prefix = local[:1] if local else "u"
+        return f"{prefix}***@{domain}"
+
+
+class VoltDiagnosticsMonitor:
+    def __init__(
+        self,
+        core: VoltRupturaCore,
+        accounts: VoltAccountManager,
+        retention: VoltRetentionEngine,
+        intel: VoltSectorIntelEngine,
+    ):
+        self.core = core
+        self.accounts = accounts
+        self.retention = retention
+        self.intel = intel
+        self.logs = VoltErrorLogBook()
+        self.started_at = int(time.time())
+        self.step_calls = 0
+        self.error_count = 0
+        self.last_dt = 0.016
+        self.last_action = "none"
+
+    def mark_step(self, dt: float, action: str = "") -> None:
+        self.step_calls += 1
+        self.last_dt = round(max(0.0, float(dt)), 5)
+        if action:
+            self.last_action = str(action)[:40]
+
+    def mark_error(self, source: str, exc: BaseException) -> None:
+        self.error_count += 1
+        self.logs.capture_exception(source, exc)
+
+    def _check_file(self, path: str) -> Dict[str, Any]:
+        exists = bool(path and os.path.exists(path))
+        size_bytes = os.path.getsize(path) if exists else 0
+        return {"path": path, "exists": exists, "size_bytes": size_bytes}
+
+    def run_self_check(self) -> Dict[str, Any]:
+        fy = self.core.floor_y()
+        op_box = self.core.operator.hitbox(self.core.cam_x)
+        sector_count = len(VOLT_SECTORS)
+        active_sid = self.core.sector.sector_id if self.core.sector else None
+        checks = [
+            {
+                "name": "floor_geometry",
+                "ok": fy > VoltConfig.CEILING_MIN_Y and self.core.height > fy,
+                "detail": f"floor_y={round(fy, 1)} height={self.core.height}",
+            },
+            {
+                "name": "operator_hitbox",
+                "ok": op_box.w > 0 and op_box.h > 0,
+                "detail": f"w={round(op_box.w, 1)} h={round(op_box.h, 1)}",
+            },
+            {
+                "name": "sectors_loaded",
+                "ok": sector_count >= 1 and active_sid is not None,
+                "detail": f"total={sector_count} active={active_sid}",
+            },
+            {
+                "name": "account_store",
+                "ok": bool(self.accounts.active_email),
+                "detail": f"active={self.accounts.active_email} total={len(self.accounts.accounts)}",
+            },
+            {
+                "name": "retention_engine",
+                "ok": len(self.retention.objectives) >= 1,
+                "detail": f"objectives={len(self.retention.objectives)} runs={len(self.retention.run_history)}",
+            },
+            {
+                "name": "sector_intel_matrix",
+                "ok": len(self.intel.build_matrix()) == sector_count,
+                "detail": f"matrix_rows={len(self.intel.build_matrix())}",
+            },
+        ]
+        all_ok = all(item["ok"] for item in checks)
+        return {
+            "ok": all_ok,
+            "service": "VOLT: RUPTURA · Exelsos y Studios Games",
+            "uptime_sec": max(0, int(time.time()) - self.started_at),
+            "step_calls": self.step_calls,
+            "error_count": self.error_count,
+            "last_dt": self.last_dt,
+            "last_action": self.last_action,
+            "checks": checks,
+            "storage": {
+                "save": self._check_file(ESG_SAVE.save_path),
+                "accounts": self._check_file(self.accounts.accounts_path),
+                "runtime_log": self._check_file(self.logs.log_file_path),
+            },
+            "routes": [
+                "/",
+                "/play",
+                "/hud-pro",
+                "/release",
+                "/health",
+                "/api/volt/state",
+                "/api/volt/step",
+                "/api/volt/sectors",
+                "/api/volt/profile",
+                "/api/volt/workshop",
+                "/api/volt/guide",
+                "/api/volt/account",
+                "/api/volt/retention",
+                "/api/volt/intel",
+                "/api/volt/diagnostics",
+                "/api/volt/deploy-manifest",
+            ],
+        }
+
+
+ESG_INTEL = VoltSectorIntelEngine(VOLT_GAME, ESG_ACCOUNTS, ESG_RETENTION)
+ESG_DIAGNOSTICS = VoltDiagnosticsMonitor(VOLT_GAME, ESG_ACCOUNTS, ESG_RETENTION, ESG_INTEL)
+ESG_DIAGNOSTICS.logs.record(
+    "INFO",
+    "boot_part5",
+    "Módulo completo de telemetría, clasificación, diagnóstico y despliegue inicializado.",
+)
+
+
+def _wire_diagnostics_hooks() -> None:
+    orig_update = VOLT_GAME.update
+
+    def _tracked_update(dt: float) -> None:
+        ESG_DIAGNOSTICS.mark_step(dt, VOLT_GAME.last_event)
+        orig_update(dt)
+
+    VOLT_GAME.update = _tracked_update
+
+    @app.errorhandler(Exception)
+    def _handle_volt_exception(err: Exception) -> Response:
+        ESG_DIAGNOSTICS.mark_error("flask_router", err)
+        code = getattr(err, "code", 500)
+        if not isinstance(code, int) or code < 400 or code > 599:
+            code = 500
+        return jsonify({
+            "ok": False,
+            "error": type(err).__name__,
+            "message": str(err),
+            "diagnostics_endpoint": "/api/volt/diagnostics",
+        }), code
+
+
+_wire_diagnostics_hooks()
+
+
+@app.route("/api/volt/intel")
+def volt_intel_api() -> Response:
+    try:
+        return jsonify({
+            "ok": True,
+            "intel": ESG_INTEL.build_leaderboard_snapshot(),
+        })
+    except Exception as exc:
+        ESG_DIAGNOSTICS.mark_error("intel_api", exc)
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.route("/api/volt/diagnostics")
+def volt_diagnostics_api() -> Response:
+    try:
+        report = ESG_DIAGNOSTICS.run_self_check()
+        report["recent_logs"] = ESG_DIAGNOSTICS.logs.recent(40)
+        return jsonify(report)
+    except Exception as exc:
+        ESG_DIAGNOSTICS.mark_error("diagnostics_api", exc)
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.route("/api/volt/deploy-manifest")
+def volt_deploy_manifest_api() -> Response:
+    manifest = {
+        "brand": "Exelsos y Studios Games",
+        "project": "VOLT: RUPTURA",
+        "repo_slug": "volt-esg",
+        "entry_file": "volt-esg.py",
+        "recommended_start_command": "gunicorn volt-esg:app --bind 0.0.0.0:$PORT",
+        "local_run_command": "python volt-esg.py",
+        "requirements_suggested": ["flask>=3.0.0", "gunicorn>=22.0.0"],
+        "render_checklist": [
+            "Sube volt-esg.py y requirements.txt (con flask y gunicorn) al repositorio volt-esg en GitHub.",
+            "Crea un Web Service en Render conectado a volt-esg.",
+            "Configura Build Command: pip install -r requirements.txt",
+            "Configura Start Command: gunicorn volt-esg:app --bind 0.0.0.0:$PORT",
+            "Abre /release o /hud-pro y revisa /api/volt/diagnostics para confirmar estado OK.",
+        ],
+        "extension_hooks": {
+            "commercial_future_zone": "Encima del bloque if __name__ == '__main__': (monedas de electricidad, diamantes, tienda, pases y editor).",
+        },
+    }
+    return jsonify(manifest)
+
+
+@app.route("/release")
+def volt_esg_release_console() -> Response:
+    release_html = """<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>VOLT: RUPTURA · Consola de Cierre y Despliegue ESG</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 14px; min-height: 100vh;
+      background: radial-gradient(circle at 18% 12%, rgba(0, 245, 212, 0.14), transparent 45%),
+                  radial-gradient(circle at 85% 82%, rgba(163, 255, 18, 0.10), transparent 48%),
+                  linear-gradient(145deg, #040919 0%, #0a163d 55%, #061029 100%);
+      color: #f8fafc; font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    .top-bar {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+      background: rgba(8, 18, 48, 0.92); border: 1.5px solid rgba(0, 245, 212, 0.55);
+      border-radius: 16px; padding: 12px 16px; margin-bottom: 14px;
+    }
+    .badge {
+      display: inline-block; padding: 3px 10px; border-radius: 999px;
+      background: #a3ff12; color: #050d1c; font-size: 10px; font-weight: 900; letter-spacing: 0.9px;
+    }
+    h1 { margin: 4px 0 0; font-size: 22px; color: #00f5d4; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      padding: 8px 13px; border-radius: 10px; border: 1.5px solid rgba(0, 245, 212, 0.55);
+      background: rgba(255, 255, 255, 0.08); color: #ffffff;
+      font-size: 12px; font-weight: 800; cursor: pointer; text-decoration: none;
+    }
+    .btn-go {
+      background: linear-gradient(90deg, #a3ff12 0%, #00f5d4 100%);
+      color: #051120; border: 0;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+    .panel {
+      background: rgba(8, 18, 48, 0.90);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 16px; padding: 14px;
+    }
+    .panel h2 { margin: 0 0 10px; font-size: 14px; color: #ffd166; }
+    .chk-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 6px 8px; border-radius: 9px; background: rgba(4, 10, 28, 0.72);
+      margin-bottom: 6px; font-size: 12px;
+    }
+    .ok-pill { color: #a3ff12; font-weight: 900; }
+    .fail-pill { color: #ff2a6d; font-weight: 900; }
+    .cmd-box {
+      background: #030714; border: 1px solid rgba(0, 245, 212, 0.35);
+      border-radius: 10px; padding: 9px 11px; font-family: monospace; font-size: 12px;
+      color: #00f5d4; margin-bottom: 8px; overflow-x: auto;
+    }
+    .step-ol { margin: 0; padding-left: 18px; font-size: 12px; line-height: 1.55; color: #e2e8f0; }
+    .step-ol li { margin-bottom: 6px; }
+    .board-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 6px 8px; border-radius: 9px; background: rgba(4, 10, 28, 0.72);
+      margin-bottom: 6px; font-size: 12px;
+    }
+    .sec-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 6px 8px; border-radius: 9px; background: rgba(12, 24, 62, 0.65);
+      margin-bottom: 6px; font-size: 11.5px;
+    }
+    .log-list {
+      max-height: 220px; overflow-y: auto; font-family: monospace; font-size: 11px;
+      background: #030714; border-radius: 10px; padding: 8px; border: 1px solid rgba(255,255,255,0.1);
+    }
+    .log-item { padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.06); color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top-bar">
+      <div>
+        <span class="badge">EXELSOS Y STUDIOS GAMES · VOLT-ESG</span>
+        <h1>VOLT: RUPTURA · Verificación y Despliegue</h1>
+      </div>
+      <div class="actions">
+        <a class="btn btn-go" href="/hud-pro">Abrir Juego (/hud-pro)</a>
+        <a class="btn" href="/play">Portada (/play)</a>
+        <button class="btn" id="btn-refresh">Actualizar Diagnóstico</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="panel">
+        <h2>Autodiagnóstico del Sistema</h2>
+        <div id="health-summary" style="font-size:12px; color:#00f5d4; margin-bottom:8px;"></div>
+        <div id="checks-box"></div>
+        <div id="storage-box" style="font-size:11px; color:#94a3b8; margin-top:8px;"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Guía Rápida · GitHub y Render</h2>
+        <div class="cmd-box" id="cmd-local">python volt-esg.py</div>
+        <div class="cmd-box" id="cmd-render">gunicorn volt-esg:app --bind 0.0.0.0:$PORT</div>
+        <ol class="step-ol" id="checklist-box"></ol>
+      </div>
+
+      <div class="panel">
+        <h2>Clasificación de Operadores</h2>
+        <div id="leaderboard-box"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Matriz de Sectores</h2>
+        <div id="sector-matrix-box"></div>
+      </div>
+
+      <div class="panel" style="grid-column: 1 / -1;">
+        <h2>Bitácora de Eventos y Errores</h2>
+        <div class="log-list" id="logs-box"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    async function refreshReleaseConsole() {
+      try {
+        const [rDiag, rMan, rIntel] = await Promise.all([
+          fetch("/api/volt/diagnostics"),
+          fetch("/api/volt/deploy-manifest"),
+          fetch("/api/volt/intel")
+        ]);
+        if (rMan.ok) {
+          const man = await rMan.json();
+          document.getElementById("cmd-local").textContent = man.local_run_command || "python volt-esg.py";
+          document.getElementById("cmd-render").textContent = man.recommended_start_command || "gunicorn volt-esg:app --bind 0.0.0.0:$PORT";
+          const listEl = document.getElementById("checklist-box");
+          listEl.innerHTML = (man.render_checklist || []).map((s) => `<li>${s}</li>`).join("");
+        }
+        if (rDiag.ok) {
+          const d = await rDiag.json();
+          document.getElementById("health-summary").textContent =
+            `Estado: ${d.ok ? "OPERATIVO" : "REVISAR"} · Uptime: ${d.uptime_sec}s · Pasos: ${d.step_calls} · Errores: ${d.error_count} · Última acción: ${d.last_action || "none"}`;
+
+          const cBox = document.getElementById("checks-box");
+          cBox.innerHTML = (d.checks || []).map((c) => `
+            <div class="chk-row">
+              <span><strong>${c.name}</strong> · <span style="color:#94a3b8;">${c.detail}</span></span>
+              <span class="${c.ok ? "ok-pill" : "fail-pill"}">${c.ok ? "OK" : "FALLO"}</span>
+            </div>
+          `).join("");
+
+          const st = d.storage || {};
+          const sKeys = Object.keys(st);
+          document.getElementById("storage-box").textContent = "Persistencia: " + sKeys.map((k) => {
+            const item = st[k] || {};
+            return `${k}(${item.exists ? item.size_bytes + "B" : "memoria"})`;
+          }).join(" · ");
+
+          const lBox = document.getElementById("logs-box");
+          const logs = d.recent_logs || [];
+          lBox.innerHTML = logs.length
+            ? logs.map((l) => `<div class="log-item">[${l.level}] (${l.source}) ${l.message}</div>`).join("")
+            : `<div class="log-item">Sin registros aún.</div>`;
+        }
+        if (rIntel.ok) {
+          const intelData = await rIntel.json();
+          const snap = intelData.intel || {};
+          const entries = snap.entries || [];
+          document.getElementById("leaderboard-box").innerHTML = entries.map((e) => `
+            <div class="board-row">
+              <span>
+                <strong style="color:${e.is_current ? "#a3ff12" : "#00f5d4"};">#${e.rank} ${e.alias}</strong>
+                <span style="color:#94a3b8;">(${e.email_masked})</span>
+              </span>
+              <span>
+                <strong style="color:#ffd166;">PTS ${e.best_score}</strong> · 💠 ${e.total_cores}
+              </span>
+            </div>
+          `).join("");
+
+          const matrix = snap.sector_matrix || [];
+          document.getElementById("sector-matrix-box").innerHTML = matrix.map((m) => `
+            <div class="sec-row">
+              <span>
+                <strong>${m.title}</strong> · <span style="color:#94a3b8;">${m.tier} (${m.bpm} BPM)</span>
+              </span>
+              <span>
+                <span style="color:${m.cleared ? "#a3ff12" : (m.unlocked ? "#00f5d4" : "#ff2a6d")}; font-weight:800;">
+                  ${m.cleared ? "SUPERADO" : (m.unlocked ? "ACTIVO" : "BLOQUEADO")}
+                </span>
+                · Mejor: ${m.best_pct}% (${m.best_score} pts)
+              </span>
+            </div>
+          `).join("");
+        }
+      } catch (err) {
+        document.getElementById("health-summary").textContent = "Error consultando diagnóstico: " + err;
+      }
+    }
+
+    document.getElementById("btn-refresh").onclick = refreshReleaseConsole;
+    refreshReleaseConsole();
+  </script>
+</body>
+</html>
+"""
+    return Response(release_html, mimetype="text/html; charset=utf-8")
+
+
+if __name__ == "__main__":
+    host_addr = os.environ.get("HOST", "0.0.0.0")
+    port_num = int(os.environ.get("PORT", "5000"))
+    debug_flag = os.environ.get("FLASK_DEBUG", "0").strip() in ("1", "true", "True", "yes", "YES")
+    ESG_DIAGNOSTICS.logs.record("INFO", "server_start", f"Iniciando VOLT: RUPTURA en {host_addr}:{port_num}")
+    app.run(host=host_addr, port=port_num, debug=debug_flag)
+# VOLT: RUPTURA · Exelsos y Studios Games (volt-esg) — Cierre listo para escalar y desplegar con broche de oro.
